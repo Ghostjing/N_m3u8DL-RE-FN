@@ -1,7 +1,7 @@
 /* N_m3u8DL-RE Web UI（fnOS index.cgi 轮询版，零依赖原生 JS） */
 'use strict';
 
-// 所有 API 通过相对 URL '?action=...' 调用当前 CGI（页面位于 .../index.cgi/ 下）
+// 通过 <base> 访问当前 CGI。读操作用查询参数，写操作用 POST 正文。
 const API = (params) => '?' + new URLSearchParams(params).toString();
 const $ = (id) => document.getElementById(id);
 
@@ -39,7 +39,8 @@ const STATUS_TEXT = {
   queued: '排队中', running: '下载中', stopping: '停止中',
   success: '已完成', failed: '失败', stopped: '已停止',
 };
-const POLL_MS = 300; // 轮询间隔（轮询 CLI 日志，越快越接近实时）
+const POLL_MS = 1200;
+const LAST_DIRECTORY_KEY = 'm3u8_last_directory';
 
 function fmtSize(bytes) {
   if (bytes == null) return '—';
@@ -58,7 +59,6 @@ function fmtTime(iso) {
 }
 
 let tasks = [];
-let dir = '';
 
 // ---------- 任务渲染（仅更新变化部分，避免 300ms 全量重绘导致按钮 hover 闪烁） ----------
 function renderTasks() {
@@ -69,7 +69,7 @@ function renderTasks() {
   countEl.textContent = active;
   countEl.classList.toggle('d-none', active === 0);
   if (!tasks.length) {
-    list.innerHTML = '<p class="empty">暂无任务，在上方创建第一个下载任务吧。</p>';
+    list.innerHTML = '<p class="empty">暂无下载任务</p>';
     return;
   }
   // 清除可能残留的空状态提示
@@ -82,7 +82,7 @@ function renderTasks() {
       // 新任务：创建卡片并绑定事件
       list.insertAdjacentHTML('beforeend', taskCard(t));
       card = $('task-' + t.id);
-      wireTaskEvents(card, t);
+      wireTaskEvents(card, t.id);
     }
     updateTaskCard(card, t);
   });
@@ -92,13 +92,33 @@ function renderTasks() {
   });
 }
 
-function wireTaskEvents(card, t) {
-  card.querySelector('.btn-stop')?.addEventListener('click', () => act({ action: 'stop', id: t.id }));
-  card.querySelector('.btn-retry')?.addEventListener('click', () => retry(t));
-  card.querySelector('.btn-del')?.addEventListener('click', async () => {
-    if (await uiConfirm('确定删除任务「' + t.name + '」的记录吗？（不会删除已下载文件）')) act({ action: 'remove', id: t.id });
+function wireTaskEvents(card, id) {
+  const currentTask = () => tasks.find((task) => task.id === id);
+  card.querySelector('.btn-stop').addEventListener('click', () => changeTask('stop', id));
+  card.querySelector('.btn-retry').addEventListener('click', () => retry(id));
+  card.querySelector('.btn-replace').addEventListener('click', () => showRetryDialog(currentTask()));
+  card.querySelector('.btn-del').addEventListener('click', async () => {
+    const task = currentTask();
+    if (task && await uiConfirm('删除任务「' + task.name + '」的记录？已保存的文件仍可从飞牛文件管理访问。')) {
+      await changeTask('remove', id);
+    }
   });
-  wireOpenButtons(card, t);
+  card.querySelector('.btn-open-file').addEventListener('click', () => {
+    const task = currentTask();
+    if (task?.realOutDir && task.outputFiles?.length === 1) {
+      openViaFn('openFile', task.realOutDir.replace(/\/+$/, '') + '/' + task.outputFiles[0]);
+    }
+  });
+  card.querySelector('.btn-open-dir').addEventListener('click', () => {
+    const path = currentTask()?.realOutDir;
+    if (path) openViaFn('openFileManager', path);
+  });
+}
+
+async function changeTask(action, id) {
+  const data = await act({ action, id }, 'POST');
+  if (!data.ok) uiToast(data.error);
+  else await refreshTasks();
 }
 
 function taskBadge(t) {
@@ -123,6 +143,9 @@ function taskDesc(t, pct) {
     if (t.segments) parts.push(`共 ${t.segments.split('/').pop()} 分片`);
   } else if (t.status === 'failed' || t.status === 'stopped') {
     parts.push(t.last || STATUS_TEXT[t.status] || t.status);
+    if (t.status === 'failed' && /\b(401|403|410)\b|forbidden|unauthorized/i.test(t.last || '')) {
+      parts.push('请检查链接有效期或源站要求的请求头');
+    }
   }
   return parts.join(' · ') || '准备中…';
 }
@@ -151,9 +174,11 @@ function updateTaskCard(card, t) {
   const showStop = t.status === 'running' || t.status === 'queued';
   const showRetry = ['failed', 'stopped'].includes(t.status);
   const showDel = ['success', 'failed', 'stopped'].includes(t.status);
-  const showOpen = t.status === 'success' && t.outDir;
+  const showOpen = t.status === 'success' && t.realOutDir;
   card.querySelector('.btn-stop')?.classList.toggle('d-none', !showStop);
   card.querySelector('.btn-retry')?.classList.toggle('d-none', !showRetry);
+  card.querySelector('.btn-replace')?.classList.toggle('d-none', !showRetry);
+  lastEl.classList.toggle('task-error', t.status === 'failed');
   card.querySelector('.btn-del')?.classList.toggle('d-none', !showDel);
   card.querySelector('.btn-open-file')?.classList.toggle('d-none', !(showOpen && t.outputFiles && t.outputFiles.length === 1));
   card.querySelector('.btn-open-dir')?.classList.toggle('d-none', !showOpen);
@@ -183,24 +208,12 @@ function taskCard(t) {
     <div class="task-actions">
       <button class="btn btn-sm btn-outline-danger btn-stop${(t.status === 'running' || t.status === 'queued') ? '' : ' d-none'}">停止</button>
       <button class="btn btn-sm btn-outline-secondary btn-retry${['failed', 'stopped'].includes(t.status) ? '' : ' d-none'}">重试</button>
+      <button class="btn btn-sm btn-outline-primary btn-replace${['failed', 'stopped'].includes(t.status) ? '' : ' d-none'}">换链接重试</button>
       <button class="btn btn-sm btn-outline-secondary btn-del${['success', 'failed', 'stopped'].includes(t.status) ? '' : ' d-none'}">删除记录</button>
-      <button class="btn btn-sm btn-outline-primary btn-open-file${t.status === 'success' && t.outDir && t.outputFiles && t.outputFiles.length === 1 ? '' : ' d-none'}">打开文件</button>
-      <button class="btn btn-sm btn-outline-primary btn-open-dir${t.status === 'success' && t.outDir ? '' : ' d-none'}">打开目录</button>
+      <button class="btn btn-sm btn-outline-primary btn-open-file${t.status === 'success' && t.realOutDir && t.outputFiles && t.outputFiles.length === 1 ? '' : ' d-none'}">打开文件</button>
+      <button class="btn btn-sm btn-outline-primary btn-open-dir${t.status === 'success' && t.realOutDir ? '' : ' d-none'}">打开目录</button>
     </div>
   </div>`;
-}
-
-// 调用 fnOS 打开任务文件/目录（优先使用真实路径 /vol1/...，fnOS 才能识别）
-function wireOpenButtons(card, t) {
-  const realDir = t.realOutDir || t.outDir;
-  card.querySelector('.btn-open-file')?.addEventListener('click', () => {
-    if (t.outputFiles && t.outputFiles.length) {
-      openViaFn('openFile', realDir.replace(/\/+$/, '') + '/' + t.outputFiles[0], t.outputFiles[0]);
-    }
-  });
-  card.querySelector('.btn-open-dir')?.addEventListener('click', () => {
-    openViaFn('openFileManager', realDir, t.name);
-  });
 }
 
 function esc(s) {
@@ -210,25 +223,31 @@ function esc(s) {
 }
 
 // ---------- API ----------
-async function act(params) {
+async function act(params, method = 'GET') {
   try {
-    const res = await fetch(API(params));
-    return await res.json();
-  } catch (e) {
-    uiToast('操作失败: ' + e.message);
-    return { ok: false };
+    const body = new URLSearchParams(params);
+    const response = method === 'POST'
+      ? await fetch(document.baseURI, { method, body })
+      : await fetch(API(params), { cache: 'no-store' });
+    return await response.json();
+  } catch (_) {
+    return { ok: false, error: '无法连接下载器，请重新打开应用后重试' };
   }
 }
 
+let refreshingTasks = false;
 async function refreshTasks() {
+  if (refreshingTasks) return;
+  refreshingTasks = true;
   try {
     const data = await act({ action: 'status' });
     if (data.ok && Array.isArray(data.tasks)) {
       tasks = data.tasks;
-      dir = data.dir || dir;
       renderTasks();
     }
-  } catch (_) { /* 网络抖动忽略 */ }
+  } finally {
+    refreshingTasks = false;
+  }
 }
 
 // ---------- 配置字段定义（对应 N_m3u8DL-RE 全部命令行参数，中文说明） ----------
@@ -256,7 +275,6 @@ const CFG_FIELDS = {
       title: '混流与字幕',
       checks: [{ key: 'subonly', label: '只下载字幕', hint: '--sub-only' }],
       fields: [
-        { key: 'mux', label: '完成后混流格式', type: 'select', options: [['mp4', 'mp4'], ['mkv', 'mkv'], ['', '不混流']], hint: '-M format=mkv/mp4' },
         { key: 'sub_format', label: '字幕输出格式', type: 'select', options: [['SRT', 'SRT'], ['VTT', 'VTT']], hint: '--sub-format' },
       ],
     },
@@ -396,42 +414,27 @@ function collectCfgParams(params) {
 
 // ---------- fnOS SDK 单例（关键：整个页面只与宿主握手一次，重复 new TrimApp() 会导致
 //   宿主只响应首次握手，后续点击打开/浏览静默无响应；重开应用=新页面所以又能用） ----------
-let trimSdkPromise = null;
-function getTrimSdk(force) {
-  if (!trimSdkPromise || force) {
+let trimSdkPromise;
+function getTrimSdk() {
+  if (!trimSdkPromise) {
     trimSdkPromise = import('./vendor/trim-app.js').then(({ TrimApp }) => new TrimApp());
   }
   return trimSdkPromise;
 }
-// 返回可用（宿主桥接就绪）的 SDK；不可用时返回 null（调用方可选择重建一次）
-async function sdkReady(force) {
-  try {
-    const sdk = await getTrimSdk(force);
-    await sdk.ready();
-    if (sdk.isWeb && !sdk.isStandaloneWeb) {
-      try { sdk.getWebMethods(); return sdk; } catch (_) { return null; }
-    }
-  } catch (_) { /* 加载失败 */ }
-  return null;
-}
 
-// 调用 fnOS 打开文件/目录（开放平台 SDK 页面路由能力，无 Scope 要求）
-// 失败时错误可见，并提供"复制路径"兜底
-async function openViaFn(method, path, displayName) {
+async function openViaFn(method, path) {
   try {
-    let sdk = await sdkReady(false);
-    if (!sdk) sdk = await sdkReady(true); // 宿主桥接可能晚建立，重建一次
-    if (!sdk) throw new Error('当前为独立浏览器环境或 fnOS 宿主桥接不可用，无法直接打开');
-    await sdk[method](path);
-    uiToast('已通过 fnOS 打开' + (displayName ? '：' + displayName : ''), 'success');
-  } catch (e) {
-    console.error('[fnOS open]', method, path, e);
-    try {
-      await navigator.clipboard.writeText(path || '');
-      uiToast('fnOS 打开失败：' + (e && e.message ? e.message : e) + '，路径已复制到剪贴板', 'warn');
-    } catch (_) {
-      uiToast('fnOS 打开失败：' + (e && e.message ? e.message : e) + '（路径：' + path + '）', 'danger');
+    const sdk = await getTrimSdk();
+    await sdk.ready();
+    if (sdk.isStandaloneWeb) throw new Error('请从飞牛 App 或网页桌面打开下载器');
+    const response = await sdk[method](path);
+    if (response?.code != null && Number(response.code) !== 0) {
+      throw new Error(response.msg || '飞牛无法打开该路径');
     }
+  } catch (error) {
+    $('open-path').value = path;
+    $('open-message').textContent = error.message || '飞牛无法打开该路径';
+    bootstrap.Modal.getOrCreateInstance($('open-modal')).show();
   }
 }
 
@@ -461,9 +464,9 @@ const DIRECTORY_AUTH_KEY = 'm3u8_directory_auth';
 function showPickedDirectory(path) {
   if (typeof path !== 'string' || !path.startsWith('/')) return false;
 
-  $('f-dir').value = 'custom';
+  setDirectoryMode('custom');
   $('f-custom-dir').value = path;
-  $('f-custom-dir').closest('.custom-dir').classList.remove('d-none');
+  $('form-msg').classList.add('is-success');
   $('form-msg').textContent = '已选择目录：' + path;
   return true;
 }
@@ -491,6 +494,7 @@ async function openDirectoryAuth(sdk, params) {
 // 飞牛 App 1.38.0 起可用原生目录选择器，旧版使用同窗口的网页授权。
 $('btn-browse').addEventListener('click', async () => {
   $('form-msg').textContent = '';
+  $('form-msg').classList.remove('is-success');
   const button = $('btn-browse');
   button.disabled = true;
   try {
@@ -517,6 +521,7 @@ $('btn-browse').addEventListener('click', async () => {
     }
 
     const result = await sdk.pickUserFile(params);
+    if (result?.code != null && Number(result.code) !== 0) throw new Error(result.msg || '目录选择失败');
     if (!showPickedDirectory(extractPickedPath(result))) {
       $('form-msg').textContent = '未选择目录，可以手动输入路径';
     }
@@ -529,63 +534,104 @@ $('btn-browse').addEventListener('click', async () => {
   }
 });
 
-// 输出目录切换：显示/隐藏自定义目录行
-$('f-dir').addEventListener('change', () => {
-  const isCustom = $('f-dir').value === 'custom';
+// ---------- 新建任务与换链接重试 ----------
+function setDirectoryMode(mode) {
+  const isCustom = mode === 'custom';
+  $('f-dir').value = mode;
   $('f-custom-dir').closest('.custom-dir').classList.toggle('d-none', !isCustom);
-  if (isCustom) $('f-custom-dir').focus();
+}
+
+$('f-dir').addEventListener('change', () => {
+  setDirectoryMode($('f-dir').value);
+  if ($('f-dir').value === 'custom') $('f-custom-dir').focus();
 });
 
-$('task-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
+function restoreLastDirectory() {
+  try {
+    const path = localStorage.getItem(LAST_DIRECTORY_KEY);
+    if (path?.startsWith('/')) {
+      $('f-custom-dir').value = path;
+      setDirectoryMode('custom');
+    }
+  } catch (_) { /* 存储不可用时使用默认目录 */ }
+}
+
+$('task-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
   const url = $('f-url').value.trim();
   if (!url) return;
   const params = { action: 'create', url, name: $('f-name').value.trim() };
   collectCfgParams(params);
-  const custom = $('f-custom-dir').value.trim();
-  if ($('f-dir').value === 'custom') {
-    // 自定义目录：必须选择或输入有效路径（不再静默回退默认目录）
-    if (!custom) {
-      $('form-msg').textContent = '请点击「浏览…」选择目录或手动输入路径';
-      $('f-custom-dir').focus();
-      return;
-    }
-    if (!custom.startsWith('/')) {
-      $('form-msg').textContent = '自定义目录需以 / 开头（如 /vol1/Users/admin/Downloads）';
-      return;
-    }
-    params.dir = custom;
+  const custom = $('f-dir').value === 'custom' ? $('f-custom-dir').value.trim() : '';
+  const message = $('form-msg');
+  message.classList.remove('is-success');
+  message.textContent = '';
+  if ($('f-dir').value === 'custom' && !custom.startsWith('/')) {
+    message.textContent = '请选择目录，或输入以 / 开头的 NAS 路径';
+    $('f-custom-dir').focus();
+    return;
   }
-  const btn = $('btn-submit');
-  btn.disabled = true;
-  $('form-msg').textContent = '';
+  if (custom) params.dir = custom;
+
+  const button = $('btn-submit');
+  button.disabled = true;
   try {
-    const data = await act(params);
-    if (!data.ok) throw new Error(data.error || '创建失败');
+    const data = await act(params, 'POST');
+    if (!data.ok) {
+      message.textContent = data.error;
+      return;
+    }
+    try {
+      if (custom) localStorage.setItem(LAST_DIRECTORY_KEY, custom);
+      else localStorage.removeItem(LAST_DIRECTORY_KEY);
+    } catch (_) { /* 任务已提交 */ }
     $('f-url').value = '';
     $('f-name').value = '';
+    message.classList.add('is-success');
+    message.textContent = '已添加到下载任务';
     await refreshTasks();
-  } catch (err) {
-    $('form-msg').textContent = err.message;
   } finally {
-    btn.disabled = false;
+    button.disabled = false;
   }
 });
 
-// 重试 = 用创建时的原始参数重新提交
-async function retry(t) {
-  const params = { action: 'create' };
-  if (t.rawparams) {
-    const rp = new URLSearchParams(t.rawparams);
-    for (const [k, v] of rp) params[k] = v;
-  } else {
-    params.url = t.url;
-    params.name = t.name;
-  }
-  const data = await act(params);
-  if (!data.ok) uiToast(data.error || '重试失败');
-  else await refreshTasks();
+async function retry(id, url) {
+  const params = { action: 'retry', id };
+  if (url) params.url = url;
+  const data = await act(params, 'POST');
+  if (data.ok) await refreshTasks();
+  else if (!url) uiToast(data.error);
+  return data;
 }
+
+function showRetryDialog(task) {
+  if (!task) return;
+  const form = $('retry-form');
+  form.reset();
+  form.dataset.taskId = task.id;
+  $('retry-name').textContent = task.name;
+  $('retry-message').textContent = '';
+  bootstrap.Modal.getOrCreateInstance($('retry-modal')).show();
+}
+
+$('retry-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const url = $('retry-url').value.trim();
+  if (!url) return;
+  const button = $('retry-submit');
+  button.disabled = true;
+  try {
+    const data = await retry(event.currentTarget.dataset.taskId, url);
+    if (data.ok) {
+      bootstrap.Modal.getOrCreateInstance($('retry-modal')).hide();
+      uiToast('已用新链接创建任务', 'success');
+    } else {
+      $('retry-message').textContent = data.error;
+    }
+  } finally {
+    button.disabled = false;
+  }
+});
 
 // ---------- 文件标签页 ----------
 document.querySelectorAll('.nav-link[data-tab]').forEach((tab) => {
@@ -603,7 +649,7 @@ async function loadFiles() {
   const box = $('file-list');
   try {
     const data = await act({ action: 'files' });
-    dir = data.dir || dir;
+    if (!data.ok) throw new Error(data.error);
     if (!data.files || !data.files.length) {
       box.innerHTML = '<p class="empty">暂无已下载文件（仅列出本应用下载的文件）</p>';
       return;
@@ -617,23 +663,24 @@ async function loadFiles() {
         </div>
         <span class="file-meta">${fmtSize(f.size)} · ${fmtTime(f.mtime)}</span>
         <span class="file-actions">
-          <button class="btn btn-sm btn-outline-primary btn-fopen" data-path="${esc(f.realPath || f.path)}" data-name="${esc(f.name)}">打开</button>
+          <button class="btn btn-sm btn-outline-primary btn-fopen" data-path="${esc(f.realPath || f.path)}" >打开</button>
           <button class="btn btn-sm btn-outline-primary btn-fopendir" data-dir="${esc(dirOf(f.realPath || f.path))}">打开目录</button>
           <a class="btn btn-sm btn-outline-secondary" href="${API({ action: 'download', path: f.path })}">下载</a>
           <button class="btn btn-sm btn-outline-danger btn-fdel" data-path="${esc(f.path)}">删除</button>
         </span>
       </div>`).join('');
     box.querySelectorAll('.btn-fopen').forEach((b) => {
-      b.addEventListener('click', () => openViaFn('openFile', b.dataset.path, b.dataset.name));
+      b.addEventListener('click', () => openViaFn('openFile', b.dataset.path));
     });
     box.querySelectorAll('.btn-fopendir').forEach((b) => {
-      b.addEventListener('click', () => openViaFn('openFileManager', b.dataset.dir, b.dataset.dir));
+      b.addEventListener('click', () => openViaFn('openFileManager', b.dataset.dir));
     });
     box.querySelectorAll('.btn-fdel').forEach((b) => {
       b.addEventListener('click', async () => {
         if (!(await uiConfirm('确定删除文件「' + b.dataset.path + '」吗？'))) return;
-        await act({ action: 'delete_file', path: b.dataset.path });
-        loadFiles();
+        const data = await act({ action: 'delete_file', path: b.dataset.path }, 'POST');
+        if (data.ok) await loadFiles();
+        else uiToast(data.error);
       });
     });
   } catch (e) {
@@ -748,9 +795,17 @@ const themeBtn = $('btn-theme');
 if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
 initTheme();
 buildCfgForm();
+restoreLastDirectory();
 refreshTasks();
-setInterval(refreshTasks, POLL_MS);
-checkUpdate(false); // 启动时静默检查一次更新（网络不可达时后端优雅降级）
+setInterval(() => {
+  if (!document.hidden && !$('tab-tasks').classList.contains('d-none')) refreshTasks();
+}, POLL_MS);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshTasks();
+});
+$('update-panel').addEventListener('toggle', (event) => {
+  if (event.currentTarget.open && !$('foot-version').textContent) checkUpdate(false);
+});
 
 // ---------- 开放平台授权回调（网页选完目录后回到本页） ----------
 async function handleAuthCallback() {

@@ -1,8 +1,8 @@
 /**
- * index.cgi 本地集成测试（git-bash 模拟 CGI 环境）
+ * index.cgi 本地集成测试（Linux Bash 模拟 CGI 环境）
  * 用法：node test/run-cgi-tests.mjs
  *
- * 构建一个假的 fnOS 应用目录（target），用 git-bash 直接执行 index.cgi，
+ * 构建一个假的 fnOS 应用目录（target），用 Bash 直接执行 index.cgi，
  * 设置 QUERY_STRING / REQUEST_METHOD / REQUEST_URI / TRIM_* 环境变量模拟 CGI 调用。
  * 覆盖：静态页面、任务创建/进度轮询/完成、停止/删除、文件管理、目录穿越防护。
  */
@@ -15,7 +15,7 @@ import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
 const PKG = path.join(ROOT, 'm3u8_down');
-const BASH = 'C:\\Program Files\\Git\\bin\\bash.exe';
+const BASH = process.platform === 'win32' ? 'C:\\Program Files\\Git\\bin\\bash.exe' : 'bash';
 
 // ---------- 构建假应用目录 ----------
 // 双路径：fs 操作用 Windows 路径；传给 bash 的环境变量用 MSYS 风格（/c/...），
@@ -39,6 +39,8 @@ fs.copyFileSync(path.join(__dirname, 'mock-nre.sh'), path.join(WT, 'bin', 'N_m3u
 for (const f of ['index.html', 'app.js', 'style.css', 'version']) {
   fs.copyFileSync(path.join(PKG, 'app', 'www', f), path.join(WT, 'www', f));
 }
+
+for (const file of ['bin/task-run.sh', 'bin/N_m3u8DL-RE']) fs.chmodSync(path.join(WT, file), 0o755);
 
 const CGI = TARGET + '/ui/index.cgi';
 
@@ -78,7 +80,7 @@ async function main() {
   console.log('== 1. 静态页面 ==');
   const page = cgi({ uri: '/cgi/ThirdParty/m3u8_down/index.cgi/' });
   check('index.html 返回 200 语义（无 Status 404）', !page.head.includes('404'), page.head.split('\r\n')[0]);
-  check('页面包含 N_m3u8DL-RE', page.body.includes('N_m3u8DL-RE') && page.body.includes('新建下载任务'));
+  check('页面包含任务表单和上游项目署名', page.body.includes('新建下载任务') && page.body.includes('Youngxj'));
   check('Content-Type text/html', /text\/html/i.test(page.head), page.head.split('\r\n')[0]);
 
   const js = cgi({ uri: '/cgi/ThirdParty/m3u8_down/index.cgi/app.js' });
@@ -109,11 +111,21 @@ async function main() {
   } catch (e) {
     check('create 返回合法 JSON', false, created.body);
   }
-  // URL 含 & 的解析正确性：从 status 返回的 task.url 验证
+  // 下载时保留完整 URL，任务列表隐藏签名。
   const st0 = cgi({ query: 'action=status' });
   const j0 = JSON.parse(st0.body);
   const t0 = (j0.tasks || []).find((x) => x.id === taskId);
-  check('URL 含 & 参数被完整解析', !!t0 && t0.url.includes('sig=2'), t0 ? t0.url : '(无任务)');
+  const taskMeta = (id) => fs.readFileSync(path.join(WV, 'tasks', id + '.meta'), 'utf8');
+  check('URL 含 & 参数被完整解析', taskMeta(taskId).includes('url=https://example.com/a/b.m3u8?token=1&sig=2'));
+  check('状态响应隐藏 URL 签名与任务参数', t0?.url === 'https://example.com/a/b.m3u8' && !t0.rawParams);
+  const blockedGet = cgi({ query: createBody });
+  check('GET 创建任务返回 405', /405/.test(blockedGet.head));
+  const missingDir = SHARE + '/不存在的目录';
+  const rejected = cgi({ method: 'POST', body: 'action=create&url=https%3A%2F%2Fexample.com%2Fa.m3u8&dir=' + enc(missingDir) });
+  check('保存目录不可用时拒绝创建任务', JSON.parse(rejected.body).ok === false && !fs.existsSync(missingDir));
+
+  // 任务启动后写入同一目录的其他文件也无需登记。
+  fs.writeFileSync(path.join(WS, '下载过程中写入.txt'), 'unrelated');
 
   console.log('== 3. 实时进度轮询（最多 30s）==');
   let maxProgress = 0, sawRunning = false, lastLen = 0, finalStatus = null, optionsOk = false;
@@ -157,12 +169,32 @@ async function main() {
     check('文件列表包含任务输出', hasFile, JSON.stringify(names));
     check('文件列表含完整路径', (j.files || []).some((f) => f.path && f.path.includes('测试任务.mp4')), JSON.stringify((j.files || [])[0] || {}));
     check('文件大小 > 0', (j.files || []).some((f) => f.name === '测试任务.mp4' && f.size > 0));
-    check('预置的无关文件不被列出', !names.includes('用户自己的文件.txt'), JSON.stringify(names));
+    check('预置的无关文件不被列出', !names.includes('用户自己的文件.txt') && !names.includes('下载过程中写入.txt'), JSON.stringify(names));
   } catch (e) {
     check('files 返回合法 JSON', false, files.body);
   }
   const dl = cgi({ query: `action=download&path=${enc(SHARE + '/测试任务.mp4')}` });
   check('download 返回二进制内容', dl.body.length > 0 && !dl.body.startsWith('{"ok"'), `len=${dl.body.length}`);
+
+  const unrelated = cgi({ method: 'POST', body: `action=delete_file&path=${enc(SHARE + '/下载过程中写入.txt')}` });
+  check('同目录中未登记的文件无法删除', JSON.parse(unrelated.body).ok === false);
+  check('成品使用 NAS 实际路径', JSON.parse(files.body).files.some((f) =>
+    f.path === fs.realpathSync(WS) + '/测试任务.mp4'));
+
+  const replacementUrl = 'https://example.com/replacement.m3u8?token=3&sig=4';
+  const retried = cgi({ method: 'POST', body: `action=retry&id=${taskId}&url=${enc(replacementUrl)}` });
+  const retryId = JSON.parse(retried.body).id;
+  let retryTask;
+  for (let i = 0; retryId && i < 100; i++) {
+    retryTask = JSON.parse(cgi({ query: 'action=status' }).body).tasks.find((t) => t.id === retryId);
+    if (['success', 'failed', 'stopped'].includes(retryTask?.status)) break;
+    await sleep(250);
+  }
+  check('换链接重试保留原选项和名称', retryTask?.options.muxFormat === 'mkv' &&
+    retryTask?.options.autoSelect === true && retryTask?.name === '测试任务' &&
+    taskMeta(retryId).includes('url=' + replacementUrl));
+  check('重试保留同名旧成品', retryTask?.status === 'success' &&
+    retryTask.outputFiles[0] === retryId + '-测试任务.mp4' && fs.existsSync(path.join(WS, '测试任务.mp4')));
 
   console.log('== 4d. 更新检查（离线模式：NRE_UPDATE_SKIP_NET=1）==');
   const upd = cgi({ query: 'action=update_check', env: { NRE_UPDATE_SKIP_NET: '1' } });
@@ -178,7 +210,8 @@ async function main() {
     check('update_check 返回合法 JSON', false, upd.body.slice(0, 160));
   }
   // 无 version 文件时仍应返回合法 JSON（版本字段为空）
-  const updNoVer = cgi({ query: 'action=update_check', env: { NRE_UPDATE_SKIP_NET: '1', TRIM_APPDEST: toMsys(fs.mkdtempSync(path.join(os.tmpdir(), 'nre-upd-')) + '\\x') } });
+  fs.mkdirSync(path.join(T, 'without-version'));
+  const updNoVer = cgi({ query: 'action=update_check', env: { NRE_UPDATE_SKIP_NET: '1', TRIM_APPDEST: toMsys(path.join(T, 'without-version')) } });
   let updNoVerOk = false;
   try { const j = JSON.parse(updNoVer.body); updNoVerOk = j.ok === true; } catch (_) {}
   check('无 version 文件时 update_check 仍 ok', updNoVerOk, updNoVer.body.slice(0, 120));
@@ -188,6 +221,7 @@ async function main() {
   let fbOk = false;
   try { fbOk = !!JSON.parse(fb.body).id; } catch (_) {}
   check('回退路径创建任务成功', fbOk, fb.body.slice(0, 120));
+  if (fbOk) cgi({ method: 'POST', body: `action=stop&id=${JSON.parse(fb.body).id}` });
 
   console.log('== 4c. 无 TRIM_* 环境变量（真实路径推导 appname）==');
   // 模拟 fnOS 真实布局：<T2>/m3u8_down/{ui,bin,www,var,shares}，不传任何 TRIM_*
@@ -198,6 +232,7 @@ async function main() {
   fs.copyFileSync(path.join(PKG, 'app', 'bin', 'task-run.sh'), path.join(W2, 'bin', 'task-run.sh'));
   fs.copyFileSync(path.join(__dirname, 'mock-nre.sh'), path.join(W2, 'bin', 'N_m3u8DL-RE'));
   for (const f of ['index.html', 'app.js', 'style.css', 'version']) fs.copyFileSync(path.join(PKG, 'app', 'www', f), path.join(W2, 'www', f));
+  for (const file of ['bin/task-run.sh', 'bin/N_m3u8DL-RE']) fs.chmodSync(path.join(W2, file), 0o755);
   const CGI2 = toMsys(path.join(W2, 'ui', 'index.cgi'));
   const cgi2 = (opts = {}) => {
     const r = spawnSync(BASH, [CGI2], {
@@ -222,6 +257,7 @@ async function main() {
     c2OutDir = t ? t.outDir || '' : '';
   } catch (_) {}
   check('输出目录落到 shares/downloads', c2OutDir.endsWith('shares/downloads'), c2OutDir);
+  if (c2Id) cgi2({ method: 'POST', body: `action=stop&id=${c2Id}` });
   try { fs.rmSync(T2, { recursive: true, force: true }); } catch (_) {}
 
   console.log('== 5. 安全：目录穿越防护 ==');
@@ -229,7 +265,7 @@ async function main() {
   check('download 穿越被拒绝(file)', trav1.body.includes('"ok":false'), trav1.body.slice(0, 80));
   const trav1b = cgi({ query: `action=download&path=${enc('/etc/passwd')}` });
   check('download 越权路径被拒绝(path)', trav1b.body.includes('"ok":false'), trav1b.body.slice(0, 80));
-  const trav2 = cgi({ query: `action=delete_file&file=${enc('..%2F..%2Fetc%2Fpasswd')}` });
+  const trav2 = cgi({ method: 'POST', body: `action=delete_file&file=${enc('..%2F..%2Fetc%2Fpasswd')}` });
   check('delete_file 穿越被拒绝', trav2.body.includes('"ok":false'), trav2.body.slice(0, 80));
   const trav3 = cgi({ uri: '/cgi/ThirdParty/m3u8_down/index.cgi/../../../../etc/passwd' });
   check('静态路径穿越被拒绝', trav3.head.includes('404'), trav3.head.split('\r\n')[0]);
@@ -238,7 +274,7 @@ async function main() {
   const stopId = cgi({ method: 'POST', body: `action=create&url=${enc('https://example.com/slow.m3u8')}&name=停止测试` });
   const sid = JSON.parse(stopId.body).id;
   await sleep(800);
-  const stopRes = cgi({ query: `action=stop&id=${sid}` });
+  const stopRes = cgi({ method: 'POST', body: `action=stop&id=${sid}` });
   check('stop 返回 ok', stopRes.body.includes('"ok":true'), stopRes.body.slice(0, 80));
   let stopped = false;
   for (let i = 0; i < 30; i++) {
@@ -250,12 +286,12 @@ async function main() {
   }
   check('任务已停止', stopped);
 
-  const delRes = cgi({ query: `action=remove&id=${sid}` });
+  const delRes = cgi({ method: 'POST', body: `action=remove&id=${sid}` });
   check('remove 返回 ok', delRes.body.includes('"ok":true'), delRes.body.slice(0, 80));
   const after = cgi({ query: 'action=status' });
   const jAfter = JSON.parse(after.body);
   check('任务已从列表移除', !(jAfter.tasks || []).some((t) => t.id === sid));
-  const delFile = cgi({ query: `action=delete_file&path=${enc(SHARE + '/测试任务.mp4')}` });
+  const delFile = cgi({ method: 'POST', body: `action=delete_file&path=${enc(SHARE + '/测试任务.mp4')}` });
   check('删除文件 ok', delFile.body.includes('"ok":true'));
 
   console.log(`\n结果: ${passed} 通过, ${failed} 失败`);

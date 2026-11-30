@@ -20,11 +20,11 @@ exec 2>/dev/null
 #   /cgi/ThirdParty/m3u8_down/index.cgi/app.js           → 静态资源
 #   POST action=create&url=...&name=...&auto=1             → 新建任务
 #   GET  action=status                                     → 任务列表+进度
-#   GET  action=stop&id=...                                → 停止任务
-#   GET  action=remove&id=...                              → 删除任务记录
+#   POST action=stop&id=...                                → 停止任务
+#   POST action=remove&id=...                              → 删除任务记录
 #   GET  action=files                                      → 已下载文件
 #   GET  action=download&file=xxx.mp4                      → 下载文件
-#   GET  action=delete_file&file=xxx.mp4                   → 删除文件
+#   POST action=delete_file&file=xxx.mp4                   → 删除文件
 #   GET  action=update_check                               → 应用/引擎更新检查（GitHub 不可达时优雅降级）
 
 # ---------- 路径解析 ----------
@@ -127,8 +127,8 @@ parse_params() {
     val="${pair#*=}"
     key="$(urldecode "$key")"
     if [ "$key" = "url" ]; then
-      # url 值里的 & 已被编码，这里把拆分出的片段重新拼回并最后统一解码
-      URL_RAW="$URL_RAW${URL_RAW:+&}$val"
+      # URLSearchParams 会编码链接中的 &。最后一个 URL 用于换链接重试。
+      URL_RAW="$val"
       continue
     fi
     val="$(urldecode "$val")"
@@ -205,23 +205,22 @@ read_meta() {
 task_json() {
   local meta="$1" log="$2" id="$3"
   local url name pid status createdAt exitCode outDir
-  local opt_auto opt_subonly opt_live opt_mux opt_threads
+  local opt_auto opt_subonly opt_live opt_mux opt_threads ofiles realOutDir dltotal
   url="$(read_meta "$meta" url)"
   name="$(read_meta "$meta" name)"
   pid="$(read_meta "$meta" pid)"
-  status="$(read_meta "$meta" status)"
+  status="$(sed -n 's/^status=//p' "$meta" | tail -n 1)"
   createdAt="$(read_meta "$meta" createdAt)"
   exitCode="$(read_meta "$meta" exitCode)"
   outDir="$(read_meta "$meta" outDir)"
-  rawparams="$(read_meta "$meta" rawparams)"
-  ofiles="$(read_meta "$meta" outputFiles)"
-  # 真实路径（解析符号链接，fnOS 打开文件/目录需要 /vol1/... 真实路径）
-  realOutDir="$(readlink -f "$outDir" 2>/dev/null || echo "$outDir")"
+  ofiles="$(recorded_names "$meta")"
+  realOutDir="$(recorded_dir "$meta")"
   opt_auto="$(read_meta "$meta" auto)"
   opt_subonly="$(read_meta "$meta" subonly)"
   opt_live="$(read_meta "$meta" live)"
   opt_mux="$(read_meta "$meta" mux)"
   opt_threads="$(read_meta "$meta" threads)"
+  [[ "$opt_threads" =~ ^[1-9][0-9]*$ ]] || opt_threads=""
 
   local alive=0
   if [ -n "$pid" ]; then
@@ -231,14 +230,12 @@ task_json() {
   # 推导状态
   if [ "$status" = "stopping" ]; then
     [ "$alive" -eq 1 ] || status="stopped"
+  elif [ -n "$exitCode" ]; then
+    if [ "$exitCode" = "0" ]; then status="success"; else status="failed"; fi
   elif [ "$alive" -eq 1 ]; then
     status="running"
   else
-    if [ -n "$exitCode" ]; then
-      if [ "$exitCode" = "0" ]; then status="success"; else status="failed"; fi
-    else
-      status="stopped"
-    fi
+    status="stopped"
   fi
 
   # 从日志提取进度/速度/分片/阶段/最新一行
@@ -269,7 +266,14 @@ task_json() {
   # 最新一行（去掉空行与纯进度条碎片；注意字符类中 - 必须放最后，避免 Invalid range）
   lastline="$(printf '%s\n' "$lograw" | grep -vE '^[[:space:]]*$' | grep -vE '^\[[#. =-]*\]$' | tail -n 1)"
   # 截断超长明细（如停止任务残留的长进度帧），避免前端卡片被撑超宽
+  if [ "$status" = failed ]; then
+    local errorline
+    errorline="$(printf '%s\n' "$lograw" | grep -iE 'HTTP.*(401|403|404|410|429|5[0-9]{2})|forbidden|unauthorized|permission denied|no space left|error *:' | tail -n 1)"
+    lastline="${errorline:-$lastline}"
+  fi
+  lastline="$(printf '%s' "$lastline" | sed -E 's|https?://[^[:space:]]+|[媒体链接]|g')"
   lastline="${lastline:0:300}"
+  url="${url%%[?#]*}"
 
   stage="处理中"
   if [ "$status" = "success" ]; then
@@ -312,19 +316,18 @@ task_json() {
   # outputFiles 转 JSON 数组（供界面"打开文件"按钮使用）
   local ofiles_json='[]'
   if [ -n "$ofiles" ]; then
-    local of first_of=1 ofarr
+    local of first_of=1
     ofiles_json='['
-    IFS=',' read -ra ofarr <<< "$ofiles"
-    for of in "${ofarr[@]}"; do
-      [ -n "$of" ] || continue
+    while IFS= read -r of; do
+      recorded_file "$realOutDir" "$of" >/dev/null || continue
       [ "$first_of" -eq 1 ] || ofiles_json="$ofiles_json,"
       first_of=0
       ofiles_json="$ofiles_json\"$(printf '%s' "$of" | json_escape)\""
-    done
+    done <<< "$ofiles"
     ofiles_json="$ofiles_json]"
   fi
 
-  printf '{"id":"%s","url":"%s","name":"%s","status":"%s","stage":"%s","progress":%s,"speed":"%s","segments":"%s","downloaded":"%s","total":"%s","eta":"%s","stream":"%s","exitCode":%s,"createdAt":"%s","outDir":"%s","realOutDir":"%s","outputFiles":%s,"options":%s,"rawparams":"%s","last":"%s"}' \
+  printf '{"id":"%s","url":"%s","name":"%s","status":"%s","stage":"%s","progress":%s,"speed":"%s","segments":"%s","downloaded":"%s","total":"%s","eta":"%s","stream":"%s","exitCode":%s,"createdAt":"%s","outDir":"%s","realOutDir":"%s","outputFiles":%s,"options":%s,"last":"%s"}' \
     "$id" \
     "$(printf '%s' "$url" | json_escape)" \
     "$(printf '%s' "$name" | json_escape)" \
@@ -343,7 +346,6 @@ task_json() {
     "$(printf '%s' "$realOutDir" | json_escape)" \
     "$ofiles_json" \
     "$options_json" \
-    "$(printf '%s' "$rawparams" | json_escape)" \
     "$(printf '%s' "$lastline" | json_escape)"
 }
 
@@ -373,13 +375,26 @@ create_task() {
       ;;
   esac
 
+  if [ ! -d "$TASKS_DIR" ] || [ ! -w "$TASKS_DIR" ]; then
+    echo '{"ok":false,"error":"无法写入任务目录"}'
+    return
+  fi
+
+  # 串行登记新任务，避免并发提交绕过运行任务数限制。
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$TASKS_DIR/.create-lock" && flock -x 9 || {
+      echo '{"ok":false,"error":"无法锁定任务目录"}'
+      return
+    }
+  fi
+
   # 运行中任务数限制
   local running=0 meta pid
   if [ -d "$TASKS_DIR" ]; then
     for meta in "$TASKS_DIR"/*.meta; do
       [ -e "$meta" ] || continue
       pid="$(read_meta "$meta" pid)"
-      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      if [ -n "$pid" ] && [ -z "$(read_meta "$meta" exitCode)" ] && kill -0 "$pid" 2>/dev/null; then
         running=$((running + 1))
       fi
     done
@@ -389,26 +404,29 @@ create_task() {
     return
   fi
 
-  # 确保任务/输出目录存在（若兜底仍失败，报出详细信息）
-  if [ ! -d "$TASKS_DIR" ] || [ ! -d "$SHARE_DIR" ]; then
-    mkdir -p "$TASKS_DIR" "$SHARE_DIR" 2>/dev/null
-  fi
-  if [ ! -d "$TASKS_DIR" ] || [ ! -w "$TASKS_DIR" ]; then
-    echo "{\"ok\":false,\"error\":\"无法创建任务目录: $TASKS_DIR\",\"whoami\":\"$(id -un 2>/dev/null)\",\"app_root\":\"$APP_ROOT\",\"pkgvar\":\"${TRIM_PKGVAR:-未设置}\"}"
+  local outDir="${DIR_ARG:-$SHARE_DIR}" realDir
+  if [[ "$outDir" != /* || "$outDir$NAME$URL" == *$'\n'* || "$outDir$NAME$URL" == *$'\r'* ]]; then
+    echo '{"ok":false,"error":"目录需为 NAS 绝对路径，链接、名称和目录不能含换行"}'
     return
   fi
-  if [ ! -d "$SHARE_DIR" ] || [ ! -w "$SHARE_DIR" ]; then
-    echo "{\"ok\":false,\"error\":\"无法创建输出目录: $SHARE_DIR\",\"whoami\":\"$(id -un 2>/dev/null)\",\"app_root\":\"$APP_ROOT\",\"share_paths\":\"${TRIM_DATA_SHARE_PATHS:-未设置}\"}"
+  realDir="$(realpath -e -- "$outDir")"
+  if [ ! -d "$realDir" ] || [ ! -w "$realDir" ] || [ ! -x "$realDir" ]; then
+    echo '{"ok":false,"error":"保存目录不存在或下载器没有写权限，请检查挂载和应用授权"}'
     return
   fi
-
-  # 生成任务 ID（uuid 优先，兜底时间戳）
-  local id
+  if [[ "$realDir" =~ ^(/vol[0-9]+)(/|$) ]] && ! mountpoint -q -- "${BASH_REMATCH[1]}"; then
+    echo '{"ok":false,"error":"保存目录所在的存储卷未挂载"}'
+    return
+  fi
+  local id meta log stage
   id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-8)"
   [ -n "$id" ] || id="$(date +%s)-$$"
-  local meta="$TASKS_DIR/$id.meta"
-  local log="$TASKS_DIR/$id.log"
-  local outDir="${DIR_ARG:-$SHARE_DIR}"
+  meta="$TASKS_DIR/$id.meta"
+  log="$TASKS_DIR/$id.log"
+  stage="$(mktemp -d -- "$realDir/.m3u8-$id.XXXXXX")" || {
+    echo '{"ok":false,"error":"无法在保存目录创建下载文件，请检查应用写权限和剩余空间"}'
+    return
+  }
 
   # 组装参数（使用数组避免空格问题；覆盖 N_m3u8DL-RE 全部可视化参数）
   local -a args=()
@@ -420,12 +438,19 @@ create_task() {
   fi
   [ "$AUTO" = "1" ] && args+=(--auto-select)
   [ "$CONCURRENT" = "1" ] && args+=(-mt)
-  [ -n "$MUX" ] && args+=(-M "format=$MUX")
+  if [ "$SUBONLY" != 1 ] && [ "$SKIP_MERGE" != 1 ] && [[ "$MUX" =~ ^(mp4|mkv)$ ]]; then
+    args+=(-M "format=$MUX")
+  else
+    MUX=""
+  fi
   [ "$SUBONLY" = "1" ] && args+=(--sub-only)
   [ -n "$SUB_FORMAT" ] && args+=(--sub-format "$SUB_FORMAT")
   [ "$LIVE" = "1" ] && args+=(--live-perform-as-vod)
   [ -n "$MAX_SPEED" ] && args+=(-R "$MAX_SPEED")
   # 高级
+  if [ "$SKIP_MERGE" = 1 ] && [ -z "$TMP_DIR" ]; then
+    TMP_DIR="$realDir"
+  fi
   [ -n "$TMP_DIR" ] && args+=(--tmp-dir "$TMP_DIR")
   [ -n "$RETRY_COUNT" ] && args+=(--download-retry-count "$RETRY_COUNT")
   [ -n "$TIMEOUT" ] && args+=(--http-request-timeout "$TIMEOUT")
@@ -467,40 +492,44 @@ create_task() {
   [ "$LIVE_KEEP_SEGMENTS" = "0" ] && args+=(--live-keep-segments false)
   [ "$LIVE_PIPE_MUX" = "1" ] && args+=(--live-pipe-mux)
   args+=(--no-ansi-color) # 便于进度解析
-  [ -n "$DIR_ARG" ] && args+=(--save-dir "$DIR_ARG")
+  args+=(--save-dir "$stage")
 
-  {
-    echo "id=$id"
-    echo "url=$URL"
-    echo "name=${NAME:-$id}"
-    echo "createdAt=$(date -Is)"
-    echo "status=queued"
-    echo "outDir=$outDir"
-    echo "auto=$AUTO"
-    echo "subonly=$SUBONLY"
-    echo "live=$LIVE"
-    echo "mux=$MUX"
-    echo "threads=$THREADS"
-    # 保留原始创建参数（用于界面重试）
-    echo "rawparams=$(printf '%s' "$RAW_ALL" | sed 's/&action=[^&]*//; s/^action=[^&]*&*//')"
-  } > "$meta"
-
-  # 记录任务开始前的输出目录快照（结束后由 task-run.sh 对比，识别本任务产生的文件）
-  if [ -d "$outDir" ]; then
-    (cd "$outDir" && ls -A1 2>/dev/null | sort) > "$TASKS_DIR/$id.snapshot" 2>/dev/null || true
-  else
-    : > "$TASKS_DIR/$id.snapshot"
+  if ! (umask 077
+    {
+      echo "id=$id"
+      echo "url=$URL"
+      echo "name=${NAME:-$id}"
+      echo "createdAt=$(date -Is)"
+      echo "status=queued"
+      echo "outDir=$outDir"
+      echo "realOutDir=$realDir"
+      echo "stageDir=$stage"
+      [[ "$AUTO" = 1 ]] && echo "auto=1"
+      [[ "$SUBONLY" = 1 ]] && echo "subonly=1"
+      [[ "$LIVE" = 1 ]] && echo "live=1"
+      echo "mux=$MUX"
+      if [[ "$THREADS" =~ ^[1-9][0-9]*$ ]]; then echo "threads=$THREADS"; fi
+      # 保留原始创建参数（用于界面重试）
+      echo "rawparams=$(printf '%s' "$RAW_ALL" | sed 's/&action=[^&]*//; s/^action=[^&]*&*//')"
+    } > "$meta" && : > "$log"
+  ); then
+    rm -f -- "$meta" "$log"
+    rmdir -- "$stage"
+    echo '{"ok":false,"error":"无法保存任务记录"}'
+    return
   fi
 
-  # 后台启动：优先 setsid 创建独立会话/进程组（便于整组停止）；
-  # 无 setsid 的环境（如本地测试）退化为 nohup，停止时按 pid 处理。
-  if [ -d "$outDir" ]; then
-    cd "$outDir" || true
+  # 将引擎的相对临时文件留在当前任务目录内。
+  if ! cd -- "$stage"; then
+    rm -f -- "$meta" "$log"
+    rmdir -- "$stage"
+    echo '{"ok":false,"error":"下载目录已不可用"}'
+    return
   fi
   if command -v setsid >/dev/null 2>&1; then
-    setsid "$RUNNER" "$meta" "$log" "$BIN" "${args[@]}" "$URL" </dev/null >>/dev/null 2>&1 &
+    setsid "$RUNNER" "$meta" "$log" "$BIN" "${args[@]}" "$URL" </dev/null >>/dev/null 2>&1 9>&- &
   else
-    nohup "$RUNNER" "$meta" "$log" "$BIN" "${args[@]}" "$URL" </dev/null >>/dev/null 2>&1 &
+    nohup "$RUNNER" "$meta" "$log" "$BIN" "${args[@]}" "$URL" </dev/null >>/dev/null 2>&1 9>&- &
   fi
   local pid=$!
   if [ -n "$pid" ]; then
@@ -511,13 +540,45 @@ create_task() {
   echo "{\"ok\":true,\"id\":\"$id\"}"
 }
 
+valid_task_id() {
+  [[ "$1" =~ ^([a-f0-9]{8}|[0-9]+-[0-9]+)$ ]]
+}
+
+retry_task() {
+  valid_task_id "$ID" || { echo '{"ok":false,"error":"任务编号无效"}'; return; }
+  local meta="$TASKS_DIR/$ID.meta" original replacement="$URL"
+  [ -f "$meta" ] || { echo '{"ok":false,"error":"任务不存在"}'; return; }
+  original="$(read_meta "$meta" rawparams)"
+  if [ -z "$original" ]; then
+    URL="$(read_meta "$meta" url)"
+    NAME="$(read_meta "$meta" name)"
+    DIR_ARG="$(read_meta "$meta" outDir)"
+    MUX="$(read_meta "$meta" mux)"
+    AUTO="$(read_meta "$meta" auto)"
+    SUBONLY="$(read_meta "$meta" subonly)"
+    LIVE="$(read_meta "$meta" live)"
+    THREADS="$(read_meta "$meta" threads)"
+  else
+    unset URL_RAW
+    parse_params "$original"
+  fi
+  RAW_ALL="$original"
+  if [ -n "$replacement" ]; then
+    URL="$replacement"
+    if [ -n "$original" ]; then
+      RAW_ALL="$(printf '%s' "$original" | sed -E 's/(^|&)url=[^&]*//g; s/^&//')&url=$REPLACEMENT_RAW"
+    fi
+  fi
+  create_task
+}
+
 stop_task() {
-  [ -n "$ID" ] || { echo '{"ok":false,"error":"缺少任务 id"}'; return; }
+  valid_task_id "$ID" || { echo '{"ok":false,"error":"缺少任务 id"}'; return; }
   local meta="$TASKS_DIR/$ID.meta"
   [ -f "$meta" ] || { echo '{"ok":false,"error":"任务不存在"}'; return; }
   local pid
   pid="$(read_meta "$meta" pid)"
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ -z "$(read_meta "$meta" exitCode)" ] && kill -0 "$pid" 2>/dev/null; then
     echo "status=stopping" >> "$meta"
     # 对进程组发送 TERM（setsid 启动，组号=pid），8 秒后补 KILL
     kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
@@ -527,81 +588,77 @@ stop_task() {
 }
 
 remove_task() {
-  [ -n "$ID" ] || { echo '{"ok":false,"error":"缺少任务 id"}'; return; }
+  valid_task_id "$ID" || { echo '{"ok":false,"error":"缺少任务 id"}'; return; }
   local meta="$TASKS_DIR/$ID.meta"
   [ -f "$meta" ] || { echo '{"ok":false,"error":"任务不存在"}'; return; }
   local pid
   pid="$(read_meta "$meta" pid)"
-  [ -n "$pid" ] && { kill -KILL -- "-$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null; }
-  rm -f "$meta" "$TASKS_DIR/$ID.log" "$TASKS_DIR/$ID.snapshot"
+  if [ -n "$pid" ] && [ -z "$(read_meta "$meta" exitCode)" ] && kill -0 "$pid" 2>/dev/null; then
+    echo '{"ok":false,"error":"请先停止任务"}'
+    return
+  fi
+  local stage="$(read_meta "$meta" stageDir)" root="$(recorded_dir "$meta")"
+  if [ -n "$root" ] && [[ "$stage" == "$root/.m3u8-$ID."* && "${stage#"$root/"}" != */* ]] && [ ! -L "$stage" ]; then
+    rm -rf -- "$stage"
+  fi
+  rm -f -- "$meta" "$TASKS_DIR/$ID.log" "$TASKS_DIR/$ID.snapshot"
   echo '{"ok":true}'
 }
 
 # ---------- 文件管理 ----------
-# 已下载文件列表：仅汇总程序自身记录的任务输出文件（不扫描目录，
-# 避免把用户目录中的无关文件都列出来）。路径校验仍基于允许根目录。
-allowed_roots() {
-  printf '%s\n' "$SHARE_DIR"
-  [ -n "$REAL_SHARE" ] && printf '%s\n' "$REAL_SHARE"
-  [ -n "$REAL_SHARE" ] && printf '%s\n' "$REAL_SHARE/downloads"
-  if [ -d "$TASKS_DIR" ]; then
-    local meta o
-    for meta in "$TASKS_DIR"/*.meta; do
-      [ -e "$meta" ] || continue
-      o="$(read_meta "$meta" outDir)"
-      [ -n "$o" ] && printf '%s\n' "$o"
-    done
+recorded_dir() {
+  local dir current stored
+  dir="$(read_meta "$1" outDir)"
+  [ -n "$dir" ] || return 1
+  current="$(realpath -e -- "$dir")" || return 1
+  [ -d "$current" ] || return 1
+  if [[ "$current" =~ ^(/vol[0-9]+)(/|$) ]] && ! mountpoint -q -- "${BASH_REMATCH[1]}"; then
+    return 1
+  fi
+  stored="$(read_meta "$1" realOutDir)"
+  [ -z "$stored" ] || [ "$current" = "$stored" ] || return 1
+  printf '%s\n' "$current"
+}
+
+recorded_names() {
+  if grep -q '^outputFile=' "$1"; then
+    sed -n 's/^outputFile=//p' "$1"
+  else
+    read_meta "$1" outputFiles | tr ',' '\n'
   fi
 }
 
-# 路径是否在允许的输出根目录内（拒绝穿越/越权）
-path_allowed() {
-  local p="$1" root
-  [ -n "$p" ] || return 1
-  case "$p" in
-    /*) ;;
-    *) return 1 ;;
-  esac
-  while read -r root; do
-    [ -n "$root" ] || continue
-    case "$p" in
-      "$root"|"$root"/*) return 0 ;;
-    esac
-  done < <(allowed_roots | awk '!seen[$0]++')
-  return 1
+recorded_file() {
+  local root="$1" name="$2" target
+  valid_filename "$name" && [ -n "$root" ] || return 1
+  target="${root%/}/$name"
+  [ -f "$target" ] && [ "$(realpath -e -- "$target")" = "$target" ] || return 1
+  printf '%s\n' "$target"
 }
 
 list_files() {
-  local first=1 meta id outdir names name f size mtime realpath seen="|"
+  local first=1 meta root name f size mtime
+  local -a seen=()
   printf '{"ok":true,"dir":"%s","files":[' "$(printf '%s' "$SHARE_DIR" | json_escape)"
   if [ -d "$TASKS_DIR" ]; then
     for meta in "$TASKS_DIR"/*.meta; do
       [ -e "$meta" ] || continue
-      outdir="$(read_meta "$meta" outDir)"
-      names="$(read_meta "$meta" outputFiles)"
-      [ -n "$outdir" ] || continue
-      [ -n "$names" ] || continue
-      IFS=',' read -ra namearr <<< "$names"
-      for name in "${namearr[@]}"; do
-        [ -n "$name" ] || continue
-        f="$outdir/$name"
-        [ -f "$f" ] || continue
-        case "$seen" in
-          *"|$f|"*) continue ;;  # 去重
-        esac
-        seen="$seen$f|"
+      root="$(recorded_dir "$meta")" || continue
+      while IFS= read -r name; do
+        f="$(recorded_file "$root" "$name")" || continue
+        if printf '%s\n' "${seen[@]}" | grep -Fxq -- "$f"; then continue; fi
+        seen+=("$f")
         [ "$first" -eq 1 ] || printf ','
         first=0
         size="$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f" 2>/dev/null || echo 0)"
         mtime="$(stat -c %y "$f" 2>/dev/null | cut -d. -f1)"
-        realpath="$(readlink -f "$f" 2>/dev/null || echo "$f")"
         printf '{"name":"%s","path":"%s","realPath":"%s","size":%s,"mtime":"%s"}' \
           "$(printf '%s' "$name" | json_escape)" \
           "$(printf '%s' "$f" | json_escape)" \
-          "$(printf '%s' "$realpath" | json_escape)" \
+          "$(printf '%s' "$f" | json_escape)" \
           "$size" \
           "$(printf '%s' "$mtime" | json_escape)"
-      done
+      done < <(recorded_names "$meta")
     done
   fi
   printf ']}'
@@ -609,39 +666,54 @@ list_files() {
 
 # 目标文件：优先 path（绝对路径，需校验），回退 file（共享目录下的文件名）
 resolve_target() {
-  if [ -n "$PATH_ARG" ]; then
-    printf '%s' "$PATH_ARG"
-  else
+  local requested="$PATH_ARG" name root meta
+  if [ -z "$requested" ]; then
     valid_filename "$FILE" || return 1
-    printf '%s/%s' "$SHARE_DIR" "$FILE"
+    requested="$SHARE_DIR/$FILE"
   fi
+  [[ "$requested" == /* && "$requested" != *$'\n'* && "$requested" != *$'\r'* ]] || return 1
+  [ ! -L "$requested" ] || return 1
+  name="${requested##*/}"
+  valid_filename "$name" || return 1
+  local parent
+  parent="${requested%/*}"
+  parent="$(realpath -e -- "${parent:-/}")" || return 1
+  for meta in "$TASKS_DIR"/*.meta; do
+    [ -f "$meta" ] || continue
+    root="$(recorded_dir "$meta")" || continue
+    [ "$root" = "$parent" ] || continue
+    if recorded_names "$meta" | grep -Fxq -- "$name"; then
+      recorded_file "$root" "$name"
+      return
+    fi
+  done
+  return 1
 }
 
-# 文件名合法性：只允许扁平文件名，拒绝路径/穿越（兼容旧的 file 参数）
 valid_filename() {
   case "$1" in
-    ""|*/*|*\\*|*..*) return 1 ;;
+    ""|.|..|*/*|*\\*|*$'\n'*|*$'\r'*) return 1 ;;
     *) return 0 ;;
   esac
 }
 
 download_file() {
   local target
-  target="$(resolve_target)" || { json_header; echo '{"ok":false,"error":"非法文件名"}'; return; }
-  path_allowed "$target" || { json_header; echo '{"ok":false,"error":"路径不在允许范围内"}'; return; }
-  [ -f "$target" ] || { json_header; echo '{"ok":false,"error":"文件不存在"}'; return; }
+  target="$(resolve_target)" || { json_header; echo '{"ok":false,"error":"文件不存在或不在任务成品记录中"}'; return; }
   printf 'Content-Type: application/octet-stream\r\n'
-  printf 'Content-Disposition: attachment; filename="%s"\r\n\r\n' "$(basename "$target")"
-  cat "$target"
+  local filename="${target##*/}"
+  printf 'Content-Disposition: attachment; filename="%s"\r\n\r\n' "${filename//\"/_}"
+  cat -- "$target"
 }
 
 delete_file() {
   local target
-  target="$(resolve_target)" || { echo '{"ok":false,"error":"非法文件名"}'; return; }
-  path_allowed "$target" || { echo '{"ok":false,"error":"路径不在允许范围内"}'; return; }
-  [ -f "$target" ] || { echo '{"ok":false,"error":"文件不存在"}'; return; }
-  rm -f "$target"
-  echo '{"ok":true}'
+  target="$(resolve_target)" || { echo '{"ok":false,"error":"文件不存在或不在任务成品记录中"}'; return; }
+  if rm -- "$target"; then
+    echo '{"ok":true}'
+  else
+    echo '{"ok":false,"error":"无法删除文件，请检查目录权限"}'
+  fi
 }
 
 # ---------- 静态文件 ----------
@@ -658,6 +730,7 @@ serve_static() {
     *.html) ct="text/html; charset=utf-8" ;;
     *.js)   ct="application/javascript; charset=utf-8" ;;
     *.css)  ct="text/css; charset=utf-8" ;;
+    *.png)  ct="image/png" ;;
     *)      ct="application/octet-stream" ;;
   esac
   printf 'Content-Type: %s\r\n\r\n' "$ct"
@@ -779,8 +852,8 @@ update_check() {
       net="unreachable"
     fi
 
-    # 应用最新版本（本项目 Youngxj/N_m3u8DL-RE-FN，含预发布）
-    body="$(github_get "https://api.github.com/repos/Youngxj/N_m3u8DL-RE-FN/releases?per_page=1")"
+    # 检查当前 fork 的发行版本。
+    body="$(github_get "https://api.github.com/repos/Ghostjing/N_m3u8DL-RE-FN/releases?per_page=1")"
     rc=$?
     if [ $rc -eq 0 ] && [ -n "$body" ]; then
       app_latest="$(parse_json_field "$body" tag_name)"
@@ -831,14 +904,14 @@ update_check() {
 }
 
 # ---------- 请求分发 ----------
-# 解析参数：GET query + POST body（保留原始参数用于任务重试）
-QUERY="${QUERY_STRING:-}"
+# 读操作使用查询串，写操作的参数仅从 POST 正文读取。
 if [ "$REQUEST_METHOD" = "POST" ]; then
-  BODY_RAW="$(cat 2>/dev/null)"
-  parse_params "$BODY_RAW"
+  RAW_ALL="$(cat 2>/dev/null)"
+else
+  RAW_ALL="${QUERY_STRING:-}"
 fi
-parse_params "$QUERY"
-RAW_ALL="${QUERY}${QUERY:+&}${BODY_RAW:-}"
+parse_params "$RAW_ALL"
+REPLACEMENT_RAW="$URL_RAW"
 
 # 解析静态资源相对路径（如 /cgi/ThirdParty/m3u8_down/index.cgi/app.js）
 # 兼容不同 Web 服务器：优先 REQUEST_URI，其次 PATH_INFO，都没有则视为首页
@@ -864,7 +937,7 @@ if [ -z "$ACTION" ] && [ -n "$REQUEST_URI" ]; then
   URI_NO_QUERY="${REQUEST_URI%%\?*}"
   case "$URI_NO_QUERY" in
     *index.cgi)
-      local qs=""
+      qs=""
       case "$REQUEST_URI" in
         *\?*) qs="?${REQUEST_URI#*\?}" ;;
       esac
@@ -874,7 +947,18 @@ if [ -z "$ACTION" ] && [ -n "$REQUEST_URI" ]; then
   esac
 fi
 
+case "$ACTION:$REQUEST_METHOD" in
+  create:POST|retry:POST|stop:POST|remove:POST|delete_file:POST) ;;
+  create:*|retry:*|stop:*|remove:*|delete_file:*)
+    printf 'Status: 405 Method Not Allowed\r\nAllow: POST\r\n'
+    json_header
+    echo '{"ok":false,"error":"此操作需使用 POST"}'
+    exit 0
+    ;;
+esac
+
 case "$ACTION" in
+  retry)        json_header; retry_task ;;
   create)       json_header; create_task ;;
   status)       json_header; list_tasks ;;
   stop)         json_header; stop_task ;;
