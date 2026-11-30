@@ -256,7 +256,7 @@ const CFG_FIELDS = {
       title: '混流与字幕',
       checks: [{ key: 'subonly', label: '只下载字幕', hint: '--sub-only' }],
       fields: [
-        { key: 'mux', label: '完成后混流格式', type: 'select', options: [['', '不混流'], ['mkv', 'mkv'], ['mp4', 'mp4']], hint: '-M format=mkv/mp4' },
+        { key: 'mux', label: '完成后混流格式', type: 'select', options: [['mp4', 'mp4'], ['mkv', 'mkv'], ['', '不混流']], hint: '-M format=mkv/mp4' },
         { key: 'sub_format', label: '字幕输出格式', type: 'select', options: [['SRT', 'SRT'], ['VTT', 'VTT']], hint: '--sub-format' },
       ],
     },
@@ -399,12 +399,7 @@ function collectCfgParams(params) {
 let trimSdkPromise = null;
 function getTrimSdk(force) {
   if (!trimSdkPromise || force) {
-    trimSdkPromise = (async () => {
-      const mod = await import('./vendor/trim-app.js');
-      const sdk = new mod.TrimApp();
-      await sdk.ready();
-      return sdk;
-    })();
+    trimSdkPromise = import('./vendor/trim-app.js').then(({ TrimApp }) => new TrimApp());
   }
   return trimSdkPromise;
 }
@@ -412,6 +407,7 @@ function getTrimSdk(force) {
 async function sdkReady(force) {
   try {
     const sdk = await getTrimSdk(force);
+    await sdk.ready();
     if (sdk.isWeb && !sdk.isStandaloneWeb) {
       try { sdk.getWebMethods(); return sdk; } catch (_) { return null; }
     }
@@ -460,46 +456,76 @@ function extractPickedPath(res) {
   return null;
 }
 
-// 调用 fnOS 文件管理器选择目录（复用 SDK 单例；不支持时回退手动输入）
+const DIRECTORY_AUTH_KEY = 'm3u8_directory_auth';
+
+function showPickedDirectory(path) {
+  if (typeof path !== 'string' || !path.startsWith('/')) return false;
+
+  $('f-dir').value = 'custom';
+  $('f-custom-dir').value = path;
+  $('f-custom-dir').closest('.custom-dir').classList.remove('d-none');
+  $('form-msg').textContent = '已选择目录：' + path;
+  return true;
+}
+
+async function openDirectoryAuth(sdk, params) {
+  const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, '0')).join('');
+  const fields = Array.from($('task-form').querySelectorAll('input[id], select[id], textarea[id]'), (el) =>
+    [el.id, el.type === 'checkbox' ? el.checked : el.value]);
+  const redirectUri = new URL(document.baseURI);
+  sessionStorage.setItem(DIRECTORY_AUTH_KEY, JSON.stringify({ state, fields }));
+  try {
+    await sdk.openAppAuth('pickUserFile', {
+      ...params,
+      appName: 'm3u8_down',
+      redirectUri: redirectUri.origin + redirectUri.pathname,
+      state,
+    }, { target: '_self' });
+  } catch (error) {
+    sessionStorage.removeItem(DIRECTORY_AUTH_KEY);
+    throw error;
+  }
+}
+
+// 飞牛 App 1.38.0 起可用原生目录选择器，旧版使用同窗口的网页授权。
 $('btn-browse').addEventListener('click', async () => {
   $('form-msg').textContent = '';
+  const button = $('btn-browse');
+  button.disabled = true;
   try {
-    let sdk = await sdkReady(false);
-    if (!sdk) sdk = await sdkReady(true); // 宿主桥接可能晚建立，重建一次
+    const sdk = await getTrimSdk();
+    const ua = navigator.userAgent;
+    const isApp = /FNApp(?:Type|Ver)\//.test(ua);
+    const [, major, minor] = ua.match(/FNAppVer\/(\d+)\.(\d+)/) || [];
+    const needsWebAuth = isApp && !(Number(major) > 1 || (Number(major) === 1 && Number(minor) >= 38));
     const params = {
       directory: true,
       title: '选择输出目录',
       okText: '选择此目录',
       creatable: true,
     };
-    let res;
-    if (sdk && sdk.isWeb && !sdk.isStandaloneWeb) {
-      // 桌面/应用中心宿主环境：直接调起文件管理器
-      res = await sdk.pickUserFile(params);
-    } else {
-      // 独立浏览器：走 openAppAuth 授权跳转，选完后回调回本页
+
+    // 网页授权只需要生成同源 URL，无需等待旧版 App 初始化宿主桥接。
+    if (!needsWebAuth) {
+      await sdk.ready();
+    }
+    if (needsWebAuth || sdk.isStandaloneWeb) {
       $('form-msg').textContent = '正在打开文件管理器…';
-      if (!sdk) throw new Error('SDK 不可用');
-      await sdk.openAppAuth('pickUserFile', {
-        ...params,
-        appName: 'm3u8_down',
-        redirectUri: location.origin + location.pathname,
-      });
-      return; // 页面将被跳转，回调由启动时的解析处理
+      await openDirectoryAuth(sdk, params);
+      return;
     }
-    const p = extractPickedPath(res);
-    if (p) {
-      $('f-custom-dir').value = p;
-      $('f-dir').value = 'custom';
-      $('f-custom-dir').closest('.custom-dir').classList.remove('d-none');
-      $('form-msg').textContent = '已选择目录：' + p;
-    } else {
-      $('form-msg').textContent = '未获取到目录，请重试或手动输入';
-      $('f-custom-dir').focus();
+
+    const result = await sdk.pickUserFile(params);
+    if (!showPickedDirectory(extractPickedPath(result))) {
+      $('form-msg').textContent = '未选择目录，可以手动输入路径';
     }
-  } catch (e) {
-    $('form-msg').textContent = '无法打开文件管理器（需 fnOS 1.2.0401+ 并从桌面/应用中心打开本应用），请手动输入路径';
+  } catch (error) {
+    console.warn('[fnOS directory picker]', error);
+    $('form-msg').textContent = '无法打开文件管理器，请手动输入路径';
     $('f-custom-dir').focus();
+  } finally {
+    button.disabled = false;
   }
 });
 
@@ -637,6 +663,7 @@ async function initTheme() {
   // 未手动选择过 → 跟随 fnOS 主题（复用 SDK 单例），默认暗黑
   try {
     const sdk = await getTrimSdk();
+    await sdk.ready();
     if (sdk.isWeb) {
       try {
         const cfg = await sdk.getPlatformConfig();
@@ -725,23 +752,35 @@ refreshTasks();
 setInterval(refreshTasks, POLL_MS);
 checkUpdate(false); // 启动时静默检查一次更新（网络不可达时后端优雅降级）
 
-// ---------- 开放平台授权回调（独立浏览器选择目录后跳回本页） ----------
-(function handleAuthCallback() {
+// ---------- 开放平台授权回调（网页选完目录后回到本页） ----------
+async function handleAuthCallback() {
+  const url = new URL(location.href);
+  const query = url.searchParams;
+  if (query.get('method') !== 'pickUserFile' || query.get('appName') !== 'm3u8_down') return;
+
   try {
-    const q = new URLSearchParams(location.search || '');
-    const method = q.get('method');
-    if (method && (method === 'pickUserFile' || method === 'pickSharedFile')) {
-      let paths = [];
-      try { paths = JSON.parse(q.get('path') || '[]'); } catch (_) {}
-      const p = Array.isArray(paths) ? paths[0] : (typeof paths === 'string' ? paths : null);
-      if (p) {
-        $('f-dir').value = 'custom';
-        $('f-custom-dir').value = p;
-        $('f-custom-dir').closest('.custom-dir').classList.remove('d-none');
-        $('form-msg').textContent = '已选择目录：' + p;
-      } else {
-        $('form-msg').textContent = q.get('error') ? '授权未完成：' + q.get('error') : '未获取到目录';
-      }
+    const pending = JSON.parse(sessionStorage.getItem(DIRECTORY_AUTH_KEY));
+    if (!pending || query.get('state') !== pending.state) return;
+    sessionStorage.removeItem(DIRECTORY_AUTH_KEY);
+    const callback = url.href;
+    for (const key of ['method', 'appName', 'state', 'path', 'status', 'error']) query.delete(key);
+    history.replaceState(history.state, '', url);
+
+    for (const [id, value] of pending.fields) {
+      const field = $(id);
+      if (!field) continue;
+      if (field.type === 'checkbox') field.checked = value;
+      else field.value = value;
     }
-  } catch (_) { /* 忽略非回调页 */ }
-})();
+    $('f-dir').dispatchEvent(new Event('change'));
+    const sdk = await getTrimSdk();
+    const result = sdk.parseAppAuthCallback(callback);
+    if (result.status !== 'success' || !showPickedDirectory(extractPickedPath(result.path))) {
+      $('form-msg').textContent = result.error ? '目录授权未完成：' + result.error : '未选择目录，可以手动输入路径';
+    }
+  } catch (error) {
+    console.warn('[fnOS directory authorization]', error);
+    $('form-msg').textContent = '无法读取目录授权结果，请手动输入路径';
+  }
+}
+handleAuthCallback();

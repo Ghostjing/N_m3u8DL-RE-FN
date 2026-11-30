@@ -17,7 +17,8 @@ shift 3
 
 echo "startedAt=$(date -Is)" >> "$META"
 
-"$BIN" "$@" > "$LOG" 2>&1
+# 后台日志重定向时，为进度渲染器提供终端尺寸。
+COLUMNS=160 LINES=45 TERM=xterm "$BIN" "$@" > "$LOG" 2>&1
 RC=$?
 
 echo "exitCode=$RC" >> "$META"
