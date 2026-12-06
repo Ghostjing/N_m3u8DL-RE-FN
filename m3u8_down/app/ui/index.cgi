@@ -380,9 +380,9 @@ create_task() {
     return
   fi
 
-  # 串行登记新任务，避免并发提交绕过运行任务数限制。
+  # 直接锁任务目录，避免遗留锁文件的属主或权限影响任务提交。
   if command -v flock >/dev/null 2>&1; then
-    exec 9>"$TASKS_DIR/.create-lock" && flock -x 9 || {
+    exec 9<"$TASKS_DIR" && flock -x 9 || {
       echo '{"ok":false,"error":"无法锁定任务目录"}'
       return
     }

@@ -21,10 +21,10 @@
 ```bash
 git clone https://github.com/Ghostjing/N_m3u8DL-RE-FN.git
 cd N_m3u8DL-RE-FN
-node build-fpk.mjs --version v0.6.0-beta --build 28
+node build-fpk.mjs --version v0.6.0-beta --build 29
 ```
 
-在飞牛网页端进入「应用中心 → 手动安装」，选择 `dist/m3u8_down_0.6.0-beta.28_all.fpk`。安装后，从飞牛网页桌面或手机飞牛 App 打开「m3u8下载器」。
+在飞牛网页端进入「应用中心 → 手动安装」，选择 `dist/m3u8_down_0.6.0-beta.29_all.fpk`。安装后，从飞牛网页桌面或手机飞牛 App 打开「m3u8下载器」。
 
 安装也会提供 `N_m3u8DL-RE` 命令，方便通过 SSH 调用。参数见[命令行用法](m3u8_down/app/USAGE.md)。
 

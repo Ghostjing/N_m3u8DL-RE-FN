@@ -101,11 +101,15 @@ async function main() {
   const enc = (s) => encodeURIComponent(s);
   const shareEnc = enc(SHARE);
   const createBody = `action=create&url=${enc('https://example.com/a/b.m3u8?token=1&sig=2')}&name=${enc('测试任务')}&auto=1&mux=mkv&dir=${shareEnc}`;
+  // 上一版可能留下当前应用账号无法写入的任务锁文件。
+  const taskDirectory = path.join(WV, 'tasks');
+  fs.mkdirSync(taskDirectory, { recursive: true });
+  fs.writeFileSync(path.join(taskDirectory, '.create-lock'), '', { mode: 0o444 });
   const created = cgi({ method: 'POST', body: createBody });
   let taskId = null;
   try {
     const j = JSON.parse(created.body);
-    check('create 返回 ok', j.ok === true, created.body);
+    check('存在只读旧锁文件时仍可创建任务', j.ok === true, created.body);
     taskId = j.id;
     check('create 返回任务 id', !!taskId, created.body);
   } catch (e) {
